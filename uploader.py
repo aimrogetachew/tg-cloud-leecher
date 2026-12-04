@@ -1,7 +1,6 @@
 import asyncio
 import html
 import json
-import os
 import re
 import subprocess
 from pathlib import Path
@@ -12,6 +11,8 @@ from telethon.sessions import StringSession
 from telethon.tl.types import DocumentAttributeFilename
 
 import config
+
+_DIALOG_ENTITIES: dict[int, object] = {}
 
 
 def probe_video(file_path: Path) -> dict | None:
@@ -127,9 +128,39 @@ async def create_client() -> TelegramClient:
         raise RuntimeError("Missing TG_API_ID, TG_API_HASH, or TG_SESSION secrets.")
     client = TelegramClient(StringSession(config.TG_SESSION), config.TG_API_ID, config.TG_API_HASH)
     await client.start()
-    # Warm entity cache so -100... private channel IDs resolve cleanly on fresh cloud runners
-    await client.get_dialogs(limit=250)
+    me = await client.get_me()
+
+    _DIALOG_ENTITIES.clear()
+    main_dialogs = await client.get_dialogs(limit=None, archived=False)
+    arch_dialogs = await client.get_dialogs(limit=None, archived=True)
+    all_dialogs = list(main_dialogs) + list(arch_dialogs)
+
+    for d in all_dialogs:
+        ent = getattr(d, "input_entity", None) or d.entity
+        _DIALOG_ENTITIES[d.id] = ent
+
+    unique_targets = set(config.CHANNELS.values())
+    matched = sum(1 for cid in unique_targets if cid in _DIALOG_ENTITIES)
+    print(
+        f"[telegram] Logged in as @{me.username or me.id} | "
+        f"Loaded {len(all_dialogs)} dialogs ({len(arch_dialogs)} archived) | "
+        f"Matched {matched}/{len(unique_targets)} configured channels"
+    )
     return client
+
+
+async def resolve_target_entity(client: TelegramClient, channel_id: int):
+    if channel_id in _DIALOG_ENTITIES:
+        return _DIALOG_ENTITIES[channel_id]
+    try:
+        return await client.get_input_entity(channel_id)
+    except ValueError:
+        sample_channels = [cid for cid in _DIALOG_ENTITIES if str(cid).startswith("-100")][:15]
+        raise RuntimeError(
+            f"Channel {channel_id} is not accessible by this TG_SESSION account. "
+            f"Join the channel as an Admin (Post Messages) with this exact account. "
+            f"Visible -100 channel IDs sample: {sample_channels}"
+        )
 
 
 async def upload_video(
@@ -155,7 +186,7 @@ async def upload_video(
             print(f"[upload] {file_path.name}: {pct}% ({sent // (1024 * 1024)} / {total // (1024 * 1024)} MB)")
 
     try:
-        entity = await client.get_input_entity(channel_id)
+        entity = await resolve_target_entity(client, channel_id)
         for attempt in range(3):
             try:
                 uploaded = await client.upload_file(
