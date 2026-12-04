@@ -34,7 +34,7 @@ def dedup_key(filename: str, size: int) -> str:
 
 
 def download_entry(entry: dict, work_dir: Path) -> Path | None:
-    """Downloads via aria2c (16 connections) or megadl for Mega links."""
+    """Downloads via aria2c (16 connections) or megatools for Mega links."""
     work_dir.mkdir(parents=True, exist_ok=True)
     host = entry["host"]
     url = entry["download_url"]
@@ -49,12 +49,17 @@ def download_entry(entry: dict, work_dir: Path) -> Path | None:
             return None
 
     if host == "mega":
-        cmd = ["megadl", "--path", str(work_dir), url]
+        mega_url = re.sub(r"^https?://", "https://", url.strip(), flags=re.IGNORECASE)
+        cmd = ["megatools", "dl", "--no-progress", "--path", str(work_dir), mega_url]
+        if not shutil.which("megatools"):
+            cmd = ["megadl", "--no-progress", "--path", str(work_dir), mega_url]
+        print(f"[download] megatools -> {mega_url}")
         res = subprocess.run(cmd)
         if res.returncode != 0:
-            print(f"[error] megadl failed for {url}")
+            print(f"[error] megatools failed for {mega_url}")
             return None
-        files = sorted(work_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+        files = [p for p in work_dir.rglob("*") if p.is_file()]
+        files.sort(key=lambda p: p.stat().st_size, reverse=True)
         return files[0] if files else None
 
     cmd = [
@@ -128,7 +133,7 @@ async def process_url(
     max_files: int,
     uploaded_counter: list[int],
 ):
-    raw_url = raw_url.strip()
+    raw_url = re.sub(r"^https?://", "https://", (raw_url or "").strip(), flags=re.IGNORECASE)
     if not raw_url:
         return
 
@@ -145,14 +150,16 @@ async def process_url(
             "tags": parsed["tags"],
         })
         if not parsed["mirrors"]:
-            print(f"[warn] No direct Pixeldrain/Gofile/Mega links found on {raw_url}. "
-                  "If links are behind a rotating ad-shortener, paste the resolved mirror link directly.")
+            print(
+                f"[warn] No direct Pixeldrain/Gofile/Mega links found on {raw_url}. "
+                "If links are behind a rotating ad-shortener, paste the resolved mirror link directly."
+            )
             return
         for m in parsed["mirrors"]:
             resolved = resolvers.resolve_mirror_url(m["url"])
             if resolved:
                 download_entries.extend(resolved)
-                break  # Use highest-priority working mirror host
+                break
     else:
         download_entries = resolvers.resolve_mirror_url(raw_url)
 
@@ -223,7 +230,6 @@ async def process_url(
                 save_state(done_keys)
                 uploaded_counter[0] += 1
 
-                # Delete immediately to keep runner disk free
                 vid.unlink(missing_ok=True)
 
                 if uploaded_counter[0] < max_files:
