@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       urls:
-        description: "Movie/Series URLs (Pixeldrain, Gofile, Mega, Pahe, or direct links — space separated)"
+        description: "Movie/Series URLs (VF, GD, Pixeldrain, Gofile, MediaFire, Mega, Pahe, or direct — space separated)"
         required: true
         type: string
       channel:
@@ -82,7 +82,7 @@ jobs:
           cache: "pip"
 
       - name: Restore upload deduplication cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: .leech_state.json
           key: leech-state-${{ github.run_id }}
@@ -92,7 +92,7 @@ jobs:
       - name: Install system download & media tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq aria2 ffmpeg p7zip-full megatools
+          sudo apt-get install -y -qq aria2 ffmpeg p7zip-full unrar megatools
 
       - name: Install Python dependencies
         run: pip install --no-cache-dir -r requirements.txt
@@ -102,10 +102,17 @@ jobs:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          GOFILE_WT: ${{ secrets.GOFILE_WT }}
+          INPUT_URLS: ${{ inputs.urls }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_QUALITY: ${{ inputs.quality }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_MAX_FILES: ${{ inputs.max_files }}
         run: |
           python main.py \
-            --urls "${{ inputs.urls }}" \
-            --channel "${{ inputs.channel }}" \
-            --quality "${{ inputs.quality }}" \
-            --title "${{ inputs.title }}" \
-            --max-files "${{ inputs.max_files }}"
+            --urls "$INPUT_URLS" \
+            --channel "$INPUT_CHANNEL" \
+            --quality "$INPUT_QUALITY" \
+            --title "$INPUT_TITLE" \
+            --max-files "$INPUT_MAX_FILES"
