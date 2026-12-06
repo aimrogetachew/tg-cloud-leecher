@@ -1,5 +1,6 @@
-Telethon>=1.46.0
+Telethon>=1.46.0,<2.0
 cryptg>=0.6.1
 curl-cffi>=0.17.0
 beautifulsoup4>=4.12.3
 lxml>=5.3.0
+gdown>=6.0.0
