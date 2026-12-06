@@ -1,6 +1,7 @@
 import asyncio
 import html
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -13,6 +14,67 @@ from telethon.tl.types import DocumentAttributeFilename
 import config
 
 _DIALOG_ENTITIES: dict[int, object] = {}
+
+LANG_MAP = {
+    "eng": "English",
+    "en": "English",
+    "hin": "Hindi",
+    "hi": "Hindi",
+    "tam": "Tamil",
+    "ta": "Tamil",
+    "tel": "Telugu",
+    "te": "Telugu",
+    "mal": "Malayalam",
+    "ml": "Malayalam",
+    "kan": "Kannada",
+    "kn": "Kannada",
+    "jpn": "Japanese",
+    "ja": "Japanese",
+    "kor": "Korean",
+    "ko": "Korean",
+    "amh": "Amharic",
+    "am": "Amharic",
+    "spa": "Spanish",
+    "es": "Spanish",
+    "fre": "French",
+    "fra": "French",
+    "fr": "French",
+    "ara": "Arabic",
+    "ar": "Arabic",
+    "rus": "Russian",
+    "ru": "Russian",
+    "por": "Portuguese",
+    "pt": "Portuguese",
+    "tur": "Turkish",
+    "tr": "Turkish",
+    "chi": "Chinese",
+    "zho": "Chinese",
+    "zh": "Chinese",
+}
+
+
+def sanitize_filename(raw_name: str) -> str:
+    """Strips uploader @handles and release-site spam tags while preserving title, year, and quality."""
+    stem, ext = os.path.splitext(raw_name.strip())
+    ext = ext.lower() or ".mkv"
+    cleaned = re.sub(r"(?:^|[\s._-])(?:TG[._-]*)?[@#][A-Za-z0-9_.-]+", " ", stem, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"\b(?:Pahe\.in|Pahe|T4TSA\.cc|T4TSA|MoviesMod|VegaMovies|KatMovieHD|HDHub4u|"
+        r"TamilMV|1TamilMV|TamilBlasters|SkyMoviesHD|YTS\.MX|YTS|RARBG|PSA)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"[\[\]{}()]+", " ", cleaned)
+    cleaned = re.sub(r"[\s._-]+", ".", cleaned).strip(".")
+    return f"{cleaned or 'Release'}{ext}"
+
+
+def _map_lang(raw_lang: str, default: str = "English") -> str:
+    code = (raw_lang or "").strip().lower()[:3]
+    if not code or code == "und":
+        return default
+    return LANG_MAP.get(code, code.upper())
 
 
 def probe_video(file_path: Path) -> dict | None:
@@ -45,6 +107,7 @@ def probe_video(file_path: Path) -> dict | None:
 
     bitrate = int(fmt.get("bit_rate") or 0) // 1000
     v_codec = (v_stream.get("codec_name") or "").lower()
+    pix_fmt = (v_stream.get("pix_fmt") or "").lower()
     width = int(v_stream.get("width") or 0)
     height = int(v_stream.get("height") or 0)
 
@@ -52,16 +115,21 @@ def probe_video(file_path: Path) -> dict | None:
     for s in streams:
         if s.get("codec_type") != "audio":
             continue
-        lang = ((s.get("tags") or {}).get("language") or "und").upper()
-        codec = (s.get("codec_name") or "AAC").upper()
+        tags = s.get("tags") or {}
+        lang = _map_lang(tags.get("language") or tags.get("LANGUAGE") or "", default="Original")
+        raw_codec = (s.get("codec_name") or "aac").lower()
+        codec = "DDP" if "eac3" in raw_codec else raw_codec.upper()
         ch = int(s.get("channels") or 2)
-        ch_lbl = "5.1" if ch >= 6 else "2.0"
-        audios.append(f"* {codec} {ch_lbl} — {lang}")
+        ch_lbl = "5.1 (6CH)" if ch >= 6 else "2.0"
+        line = f"* {codec} {ch_lbl} — {lang}"
+        if line not in audios:
+            audios.append(line)
 
     subs = []
     for s in streams:
         if s.get("codec_type") == "subtitle":
-            lang = ((s.get("tags") or {}).get("language") or "ENG").upper()
+            tags = s.get("tags") or {}
+            lang = _map_lang(tags.get("language") or tags.get("LANGUAGE") or "", default="English")
             if lang not in subs:
                 subs.append(lang)
 
@@ -69,6 +137,7 @@ def probe_video(file_path: Path) -> dict | None:
         "duration": int(duration),
         "bitrate_kbps": bitrate,
         "video_codec": v_codec,
+        "pix_fmt": pix_fmt,
         "width": width,
         "height": height,
         "audios": audios or ["* AAC 2.0 — Original"],
@@ -94,19 +163,22 @@ def make_thumbnail(file_path: Path, duration: int) -> Path | None:
     return None
 
 
-def build_caption(file_path: Path, meta: dict, custom_title: str = "") -> str:
+def build_caption(clean_name: str, meta: dict, custom_title: str = "") -> str:
     """Builds clean caption matching THE BACKROOM parser format."""
     dur = meta["duration"]
     hrs, rem = divmod(dur, 3600)
     mins = rem // 60
     dur_str = f"{hrs}hr {mins}min" if hrs else f"{mins}min"
 
-    tv_ok = meta["video_codec"] in {"h264", "avc1", "hevc", "h265"}
+    v_codec = meta.get("video_codec", "")
+    is_10bit = "10" in meta.get("pix_fmt", "")
+    tv_ok = v_codec in {"h264", "avc1"} or (v_codec in {"hevc", "h265"} and not is_10bit)
+
     lines = []
     if custom_title:
         lines.append(f"<b>{html.escape(custom_title)}</b>\n")
     lines.append("<b>File Name:</b>")
-    lines.append(f"<code>{html.escape(file_path.name)}</code>\n")
+    lines.append(f"<code>{html.escape(clean_name)}</code>\n")
     lines.append(f"<b>Duration:</b> {dur_str}")
     if meta["bitrate_kbps"] > 0:
         lines.append(f"<b>Video Bitrate:</b> {meta['bitrate_kbps']} kbps")
@@ -114,13 +186,12 @@ def build_caption(file_path: Path, meta: dict, custom_title: str = "") -> str:
     if tv_ok:
         lines.append("✅ Can be played on TV")
     if meta["subtitles"]:
-        sub_lbl = "English" if any(s in ("ENG", "EN") for s in meta["subtitles"]) else meta["subtitles"][0]
+        sub_lbl = ", ".join(meta["subtitles"][:4])
         lines.append(f"✅ Has {html.escape(sub_lbl)} subtitles")
     lines.append("\n<b>Audio List:</b>")
     lines.extend(html.escape(a) for a in meta["audios"][:6])
 
-    caption = "\n".join(lines)
-    return caption[:1020]
+    return "\n".join(lines)[:1020]
 
 
 async def create_client() -> TelegramClient:
@@ -154,13 +225,13 @@ async def resolve_target_entity(client: TelegramClient, channel_id: int):
         return _DIALOG_ENTITIES[channel_id]
     try:
         return await client.get_input_entity(channel_id)
-    except ValueError:
+    except ValueError as exc:
         sample_channels = [cid for cid in _DIALOG_ENTITIES if str(cid).startswith("-100")][:15]
         raise RuntimeError(
             f"Channel {channel_id} is not accessible by this TG_SESSION account. "
             f"Join the channel as an Admin (Post Messages) with this exact account. "
             f"Visible -100 channel IDs sample: {sample_channels}"
-        )
+        ) from exc
 
 
 async def upload_video(
@@ -171,9 +242,9 @@ async def upload_video(
     custom_title: str = "",
 ) -> int:
     """Uploads verified video as an uncompressed document with thumbnail and FloodWait recovery."""
+    clean_name = sanitize_filename(file_path.name)
     thumb_path = make_thumbnail(file_path, meta["duration"])
-    caption = build_caption(file_path, meta, custom_title)
-    clean_name = re.sub(r"\s+", ".", file_path.name.strip())
+    caption = build_caption(clean_name, meta, custom_title)
 
     last_pct = {"val": -10}
 
@@ -181,19 +252,21 @@ async def upload_video(
         if total <= 0:
             return
         pct = int((sent / total) * 100)
-        if pct >= last_pct["val"] + 20:
+        if pct >= last_pct["val"] + 20 or pct == 100:
             last_pct["val"] = pct
-            print(f"[upload] {file_path.name}: {pct}% ({sent // (1024 * 1024)} / {total // (1024 * 1024)} MB)")
+            print(f"[upload] {clean_name}: {pct}% ({sent // (1024 * 1024)} / {total // (1024 * 1024)} MB)")
 
     try:
         entity = await resolve_target_entity(client, channel_id)
+        uploaded = None
         for attempt in range(3):
             try:
-                uploaded = await client.upload_file(
-                    str(file_path),
-                    part_size_kb=512,
-                    progress_callback=progress,
-                )
+                if uploaded is None:
+                    uploaded = await client.upload_file(
+                        str(file_path),
+                        part_size_kb=512,
+                        progress_callback=progress,
+                    )
                 msg = await client.send_file(
                     entity,
                     uploaded,
@@ -208,7 +281,7 @@ async def upload_video(
                 wait_s = int(fw.seconds) + 5
                 print(f"[telegram] FloodWait {fw.seconds}s -> sleeping {wait_s}s (attempt {attempt + 1}/3)")
                 await asyncio.sleep(wait_s)
-        raise RuntimeError(f"Failed upload after retries: {file_path.name}")
+        raise RuntimeError(f"Failed upload after retries: {clean_name}")
     finally:
         if thumb_path and thumb_path.exists():
             thumb_path.unlink(missing_ok=True)
