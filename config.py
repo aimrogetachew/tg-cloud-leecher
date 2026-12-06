@@ -2,18 +2,29 @@ import hashlib
 import os
 import re
 
-TG_API_ID = int(os.environ.get("TG_API_ID", "0"))
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    return int(raw) if raw else default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    return float(raw) if raw else default
+
+
+TG_API_ID = _env_int("TG_API_ID", 0)
 TG_API_HASH = os.environ.get("TG_API_HASH", "").strip()
 TG_SESSION = os.environ.get("TG_SESSION", "").strip()
 
 # Free-tier safety guards (Telegram Free = 2 GB max; GitHub runner disk = 14 GB)
-MAX_FILE_SIZE_BYTES = int(float(os.environ.get("MAX_FILE_SIZE_GB", "1.95")) * 1024 * 1024 * 1024)
-MAX_ARCHIVE_SIZE_BYTES = int(float(os.environ.get("MAX_ARCHIVE_SIZE_GB", "5.5")) * 1024 * 1024 * 1024)
+MAX_FILE_SIZE_BYTES = int(_env_float("MAX_FILE_SIZE_GB", 1.95) * 1024 * 1024 * 1024)
+MAX_ARCHIVE_SIZE_BYTES = int(_env_float("MAX_ARCHIVE_SIZE_GB", 5.5) * 1024 * 1024 * 1024)
 MIN_VIDEO_SIZE_BYTES = 15 * 1024 * 1024  # Skip tiny samples/trailers under 15 MB
-UPLOAD_DELAY_MIN = int(os.environ.get("UPLOAD_DELAY_MIN", "6"))
-UPLOAD_DELAY_MAX = int(os.environ.get("UPLOAD_DELAY_MAX", "12"))
-DOWNLOAD_DIR = os.environ.get("DOWNLOAD_DIR", "/tmp/tg_leech_work")
-STATE_FILE = os.environ.get("STATE_FILE", ".leech_state.json")
+UPLOAD_DELAY_MIN = _env_int("UPLOAD_DELAY_MIN", 6)
+UPLOAD_DELAY_MAX = _env_int("UPLOAD_DELAY_MAX", 12)
+DOWNLOAD_DIR = os.environ.get("DOWNLOAD_DIR", "").strip() or "/tmp/tg_leech_work"
+STATE_FILE = os.environ.get("STATE_FILE", "").strip() or ".leech_state.json"
 
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".ts"}
 ARCHIVE_EXTS = {".zip", ".rar", ".7z"}
@@ -41,7 +52,7 @@ CHANNELS = {
     "MYSTERY": -1003671025575,
     "OTHER": -1003900997247,
     "ROMANCE": -1004374667216,
-    "SCIFI": -1004472788442,
+    "SCIFI": -1004333920632,
     "SERIES": -1005680288077,
     "SERIES_2": -1005980392497,
     "SERIES_3": -1006068218538,
@@ -93,8 +104,11 @@ def pick_channel(
 ) -> tuple[str, int]:
     """Deterministically routes media to one of the 33 configured channels."""
     ov = (override_key or "AUTO").strip().upper()
-    if ov and ov != "AUTO" and ov in CHANNELS:
-        return ov, CHANNELS[ov]
+    if ov and ov != "AUTO":
+        if ov in CHANNELS:
+            return ov, CHANNELS[ov]
+        if re.fullmatch(r"-100\d+", ov):
+            return "CUSTOM", int(ov)
 
     blob = " ".join([
         title or "",
@@ -104,7 +118,7 @@ def pick_channel(
     ]).lower()
 
     # 1. Language / special categories first
-    if any(k in blob for k in ["በትርጉም", "amharic dub", "amh dub"]):
+    if any(k in blob for k in ["በትርጉም", "ትርጉም", "ተርጓሚ", "amharic dub", "amh dub"]):
         return "AMHARIC_DUBBED", CHANNELS["AMHARIC_DUBBED"]
     if re.search(r"[\u1200-\u137F]", title or "") or "amharic" in blob or "ethiopia" in blob:
         return "AMHARIC", CHANNELS["AMHARIC"]
