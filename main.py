@@ -2,7 +2,6 @@ import argparse
 import asyncio
 import hashlib
 import json
-import os
 import random
 import re
 import shutil
@@ -33,8 +32,18 @@ def dedup_key(filename: str, size: int) -> str:
     return hashlib.sha1(f"{norm}:{size // (1024 * 1024)}".encode()).hexdigest()[:16]
 
 
+def is_html_file(path: Path) -> bool:
+    if path.stat().st_size >= 2 * 1024 * 1024:
+        return False
+    try:
+        head = path.read_bytes()[:512].lstrip().lower()
+        return head.startswith((b"<!doctype html", b"<html", b"<head", b"<script"))
+    except OSError:
+        return False
+
+
 def download_entry(entry: dict, work_dir: Path) -> Path | None:
-    """Downloads via aria2c (16 connections) or megatools for Mega links."""
+    """Downloads via megatools, gdown (Google Drive), or aria2c (16 connections)."""
     work_dir.mkdir(parents=True, exist_ok=True)
     host = entry["host"]
     url = entry["download_url"]
@@ -62,12 +71,37 @@ def download_entry(entry: dict, work_dir: Path) -> Path | None:
         files.sort(key=lambda p: p.stat().st_size, reverse=True)
         return files[0] if files else None
 
+    if host in ("gdrive", "google_drive") or "drive.google.com" in url.lower():
+        if "/folders/" in url.lower():
+            cmd = ["gdown", "--folder", "--remaining-ok", url]
+        else:
+            m_id = re.search(r"(?:/file/d/|/d/|[?&]id=)([A-Za-z0-9_-]{15,})", url)
+            target = f"https://drive.google.com/uc?id={m_id.group(1)}" if m_id else url
+            cmd = ["gdown", target]
+        print(f"[download] gdown -> {url}")
+        res = subprocess.run(cmd, cwd=str(work_dir))
+        if res.returncode != 0:
+            print(f"[error] gdown exited {res.returncode}")
+            return None
+        files = [p for p in work_dir.rglob("*") if p.is_file()]
+        if not files:
+            return None
+        files.sort(key=lambda p: p.stat().st_size, reverse=True)
+        top_file = files[0]
+        if is_html_file(top_file):
+            print(f"[error] Google Drive returned an HTML page instead of media for {url}")
+            top_file.unlink(missing_ok=True)
+            return None
+        return top_file
+
     cmd = [
         "aria2c",
         "-x", "16", "-s", "16", "-k", "1M",
         "--max-tries=4",
         "--retry-wait=5",
         "--file-allocation=none",
+        "--content-disposition-default-utf8=true",
+        "--auto-file-name-renaming=false",
         "--summary-interval=15",
         "-d", str(work_dir),
     ]
@@ -88,7 +122,12 @@ def download_entry(entry: dict, work_dir: Path) -> Path | None:
     if not files:
         return None
     files.sort(key=lambda p: p.stat().st_size, reverse=True)
-    return files[0]
+    top_file = files[0]
+    if is_html_file(top_file):
+        print(f"[error] Got HTML/captcha page instead of video for {url}")
+        top_file.unlink(missing_ok=True)
+        return None
+    return top_file
 
 
 def unpack_if_archive(downloaded: Path, extract_dir: Path) -> list[Path]:
@@ -135,6 +174,13 @@ async def process_url(
 ):
     raw_url = re.sub(r"^https?://", "https://", (raw_url or "").strip(), flags=re.IGNORECASE)
     if not raw_url:
+        return
+
+    if "pahe.plus" in raw_url.lower():
+        print(
+            f"[skip] {raw_url} is a pahe.plus hCaptcha gate. "
+            "Pass the final VF / GD / Mega / Pixeldrain link after solving the captcha."
+        )
         return
 
     meta_hint = {"title": custom_title, "year": None, "genres": [], "tags": []}
@@ -208,6 +254,14 @@ async def process_url(
                 probe = uploader.probe_video(vid)
                 if not probe:
                     print(f"[skip] Invalid/corrupt video (ffprobe failed): {vid.name}")
+                    vid.unlink(missing_ok=True)
+                    continue
+
+                vcodec = str(
+                    probe.get("vcodec") or probe.get("video_codec") or probe.get("codec") or ""
+                ).lower()
+                if "av1" in vcodec:
+                    print(f"[skip] Excluded AV1 video: {vid.name}")
                     vid.unlink(missing_ok=True)
                     continue
 
