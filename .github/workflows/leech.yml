@@ -1,0 +1,118 @@
+name: Telegram Cloud Leecher
+
+on:
+  workflow_dispatch:
+    inputs:
+      urls:
+        description: "Movie/Series URLs (VF, GD, Pixeldrain, Gofile, MediaFire, Mega, Pahe, or direct — space separated)"
+        required: true
+        type: string
+      channel:
+        description: "Target Channel (AUTO routes by genre/language/series)"
+        required: true
+        default: "AUTO"
+        type: choice
+        options:
+          - AUTO
+          - ACTION
+          - ADVENTURE
+          - AMHARIC
+          - AMHARIC_DUBBED
+          - ANIMATION
+          - ANIME
+          - CHINESE_DONGHUA
+          - CLASSIC_90S
+          - COMEDY
+          - CRIME
+          - DOCUMENTARY
+          - ENGLISH
+          - EUROPEAN
+          - FAMILY
+          - FANTASY
+          - FRANCHISE_VAULT
+          - HINDI
+          - HORROR
+          - KOREAN
+          - MYSTERY
+          - OTHER
+          - ROMANCE
+          - SCIFI
+          - SERIES
+          - SERIES_2
+          - SERIES_3
+          - SERIES_4
+          - SOUTH_INDIAN
+          - THRILLER
+          - TURKISH
+          - UPCOMING
+          - WAR_HISTORY
+      quality:
+        description: "Preferred qualities (comma separated)"
+        required: false
+        default: "1080p,720p"
+        type: string
+      title:
+        description: "Optional custom title (leave empty to auto-detect)"
+        required: false
+        default: ""
+        type: string
+      max_files:
+        description: "Safety cap: max files to upload in this run"
+        required: false
+        default: "10"
+        type: string
+
+concurrency:
+  group: tg-cloud-leecher-session
+  cancel-in-progress: false
+
+jobs:
+  leech:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Restore upload deduplication cache
+        uses: actions/cache@v5
+        with:
+          path: .leech_state.json
+          key: leech-state-${{ github.run_id }}
+          restore-keys: |
+            leech-state-
+
+      - name: Install system download & media tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 ffmpeg p7zip-full unrar megatools
+
+      - name: Install Python dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Run Cloud Leecher
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          GOFILE_WT: ${{ secrets.GOFILE_WT }}
+          INPUT_URLS: ${{ inputs.urls }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_QUALITY: ${{ inputs.quality }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_MAX_FILES: ${{ inputs.max_files }}
+        run: |
+          python main.py \
+            --urls "$INPUT_URLS" \
+            --channel "$INPUT_CHANNEL" \
+            --quality "$INPUT_QUALITY" \
+            --title "$INPUT_TITLE" \
+            --max-files "$INPUT_MAX_FILES"
