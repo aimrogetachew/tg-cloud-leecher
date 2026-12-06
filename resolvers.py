@@ -1,5 +1,7 @@
+import os
 import re
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
+
 from bs4 import BeautifulSoup
 from curl_cffi import requests as cffi_requests
 
@@ -8,10 +10,26 @@ TIMEOUT = 25
 
 HOST_PRIORITY = {
     "pixeldrain": 1,
-    "gofile": 2,
-    "direct": 3,
-    "mega": 4,
+    "vikingfile": 2,
+    "gdrive": 3,
+    "gofile": 4,
+    "mediafire": 5,
+    "direct": 6,
+    "mega": 7,
 }
+
+
+def _extract_cd_filename(content_disposition: str) -> str:
+    """Extracts filename from an HTTP Content-Disposition header."""
+    if not content_disposition:
+        return ""
+    m_star = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)", content_disposition)
+    if m_star:
+        return unquote(m_star.group(1).strip().strip('"'))
+    m_plain = re.search(r'filename\s*=\s*"?([^";\r\n]+)"?', content_disposition)
+    if m_plain:
+        return unquote(m_plain.group(1).strip())
+    return ""
 
 
 def resolve_pixeldrain(url: str) -> list[dict]:
@@ -55,27 +73,48 @@ def resolve_pixeldrain(url: str) -> list[dict]:
 
 
 def resolve_gofile(url: str) -> list[dict]:
-    """Resolves Gofile folder links (/d/ID) using a fresh guest token."""
+    """Resolves Gofile folder links (/d/ID) using GOFILE_TOKEN or a fresh guest token."""
     m = re.search(r"gofile\.io/d/([A-Za-z0-9_-]+)", url)
     if not m:
         return []
     content_id = m.group(1)
-    acc = SESSION.post("https://api.gofile.io/accounts", timeout=TIMEOUT)
-    if not acc.ok:
-        return []
-    token = (acc.json().get("data") or {}).get("token")
+
+    token = os.environ.get("GOFILE_TOKEN", "").strip()
+    if not token:
+        acc = SESSION.post("https://api.gofile.io/accounts", timeout=TIMEOUT)
+        if not acc.ok:
+            print(f"[resolver] GoFile guest account creation failed: HTTP {acc.status_code}")
+            return []
+        token = (acc.json().get("data") or {}).get("token")
     if not token:
         return []
 
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-BL": "en-US",
+    }
+    wt = os.environ.get("GOFILE_WT", "").strip()
+    if wt:
+        headers["X-Website-Token"] = wt
+
     r = SESSION.get(
-        f"https://api.gofile.io/contents/{content_id}?wt=4fd6sg89d7s6",
-        headers={"Authorization": f"Bearer {token}"},
+        f"https://api.gofile.io/contents/{content_id}?contentFilter=&page=1&pageSize=1000",
+        headers=headers,
         timeout=TIMEOUT,
     )
     if not r.ok:
+        print(f"[resolver] GoFile contents failed: HTTP {r.status_code}")
         return []
 
-    children = ((r.json().get("data") or {}).get("children") or {}).values()
+    payload = r.json()
+    if payload.get("status") != "ok":
+        print(
+            f"[resolver] GoFile API rejected request ({payload.get('status')}). "
+            "Set GOFILE_TOKEN (account API key) or GOFILE_WT secret if guest access is gated."
+        )
+        return []
+
+    children = ((payload.get("data") or {}).get("children") or {}).values()
     items = []
     for ch in children:
         if ch.get("type") == "file" and ch.get("link"):
@@ -89,6 +128,75 @@ def resolve_gofile(url: str) -> list[dict]:
     return items
 
 
+def resolve_mediafire(url: str) -> list[dict]:
+    """Extracts direct download link from a MediaFire file page."""
+    try:
+        r = SESSION.get(url, timeout=TIMEOUT)
+        if not r.ok:
+            return []
+        m = re.search(r'href="(https://download\d+\.mediafire\.com/[^"]+)"', r.text)
+        if not m:
+            print(f"[resolver] MediaFire direct button not found on {url}")
+            return []
+        dl_url = m.group(1)
+        fname = unquote(urlparse(dl_url).path.rsplit("/", 1)[-1]) or "download.mkv"
+        return [{
+            "host": "mediafire",
+            "download_url": dl_url,
+            "filename": fname,
+            "size": 0,
+            "headers": {"Referer": url},
+        }]
+    except Exception as exc:
+        print(f"[resolver] MediaFire failed for {url}: {exc}")
+        return []
+
+
+def resolve_vikingfile(url: str) -> list[dict]:
+    """Handles direct VikingFile URLs or attempts extraction from /f/ landing pages."""
+    parsed = urlparse(url)
+    frag_name = unquote(parsed.fragment or "").strip()
+
+    # If the user already copied the final direct download URL after verification
+    if "/f/" not in parsed.path:
+        path_name = unquote(parsed.path.rsplit("/", 1)[-1])
+        return [{
+            "host": "vikingfile",
+            "download_url": url,
+            "filename": path_name if "." in path_name else (frag_name or ""),
+            "size": 0,
+            "headers": {"Referer": f"{parsed.scheme}://{parsed.netloc}/"},
+        }]
+
+    # Attempt to extract direct media URL from the /f/ page (works when no Turnstile challenge)
+    try:
+        r = SESSION.get(url, timeout=TIMEOUT)
+        if r.ok:
+            m = re.search(
+                r'(https?://[^\s"\'<>]+\.(?:mkv|mp4|avi|zip|rar|7z)(?:\?[^\s"\'<>]*)?)',
+                r.text,
+                re.IGNORECASE,
+            )
+            if m:
+                dl_url = m.group(1)
+                fname = unquote(urlparse(dl_url).path.rsplit("/", 1)[-1]) or frag_name
+                return [{
+                    "host": "vikingfile",
+                    "download_url": dl_url,
+                    "filename": fname,
+                    "size": 0,
+                    "headers": {"Referer": url},
+                }]
+    except Exception as exc:
+        print(f"[resolver] VikingFile probe failed for {url}: {exc}")
+
+    print(
+        f"[resolver] VikingFile page {url} requires browser verification. "
+        "Long-press the final Download button on your phone and copy the direct link instead."
+    )
+    return []
+
+
 def resolve_mirror_url(url: str) -> list[dict]:
     """Resolves any supported host URL into downloadable entries."""
     u = url.strip()
@@ -97,6 +205,18 @@ def resolve_mirror_url(url: str) -> list[dict]:
         return resolve_pixeldrain(u)
     if "gofile.io" in low:
         return resolve_gofile(u)
+    if "drive.google.com" in low or "docs.google.com" in low:
+        return [{
+            "host": "gdrive",
+            "download_url": u,
+            "filename": "",
+            "size": 0,
+            "headers": {},
+        }]
+    if "vikingfile.com" in low or "vik1ngfile.site" in low:
+        return resolve_vikingfile(u)
+    if "mediafire.com" in low:
+        return resolve_mediafire(u)
     if "mega.nz" in low:
         return [{
             "host": "mega",
@@ -106,25 +226,36 @@ def resolve_mirror_url(url: str) -> list[dict]:
             "headers": {},
         }]
 
-    # Follow direct HTTP redirects to check if it lands on Pixeldrain/Gofile/Mega or direct file
+    # Follow direct HTTP redirects to check if it lands on a supported host or direct file
     try:
         head = SESSION.get(u, allow_redirects=True, stream=True, timeout=TIMEOUT)
         final_url = str(head.url)
         ctype = (head.headers.get("content-type") or "").lower()
         clen = int(head.headers.get("content-length") or 0)
+        cd_name = _extract_cd_filename(head.headers.get("content-disposition") or "")
         head.close()
 
-        if final_url != u and any(h in final_url.lower() for h in ("pixeldrain.com", "gofile.io", "mega.nz")):
+        known_hosts = (
+            "pixeldrain.com",
+            "gofile.io",
+            "drive.google.com",
+            "vikingfile.com",
+            "vik1ngfile.site",
+            "mediafire.com",
+            "mega.nz",
+        )
+        if final_url != u and any(h in final_url.lower() for h in known_hosts):
             return resolve_mirror_url(final_url)
 
         if "text/html" not in ctype or re.search(r"\.(mkv|mp4|zip|rar|7z)(\?|$)", final_url, re.I):
-            fname = urlparse(final_url).path.rsplit("/", 1)[-1] or "download.mkv"
+            path_name = unquote(urlparse(final_url).path.rsplit("/", 1)[-1])
+            fname = cd_name or (path_name if "." in path_name else "")
             return [{
                 "host": "direct",
                 "download_url": final_url,
                 "filename": fname,
                 "size": clen,
-                "headers": {},
+                "headers": {"Referer": u},
             }]
     except Exception as exc:
         print(f"[resolver] Direct probe skipped for {u}: {exc}")
@@ -158,8 +289,14 @@ def parse_pahe_post(post_url: str, quality_filters: list[str]) -> dict:
         host = None
         if "pixeldrain.com" in low:
             host = "pixeldrain"
+        elif "vikingfile.com" in low or "vik1ngfile.site" in low:
+            host = "vikingfile"
+        elif "drive.google.com" in low:
+            host = "gdrive"
         elif "gofile.io" in low:
             host = "gofile"
+        elif "mediafire.com" in low:
+            host = "mediafire"
         elif "mega.nz" in low:
             host = "mega"
 
@@ -168,7 +305,6 @@ def parse_pahe_post(post_url: str, quality_filters: list[str]) -> dict:
 
         context_text = (a.parent.get_text(" ", strip=True) if a.parent else "") + " " + a.get_text(" ", strip=True)
         if q_terms and not any(q in context_text.lower() for q in q_terms):
-            # Keep if no quality labels appear around link (e.g. direct pack)
             if any(res in context_text.lower() for res in ("480p", "720p", "1080p", "2160p", "4k")):
                 continue
 
