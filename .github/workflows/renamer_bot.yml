@@ -18,10 +18,11 @@ jobs:
         run: pip install telethon pillow aiohttp
       - name: Start Renamer Bot
         env:
-          API_ID: ${{ secrets.API_ID }}
-          API_HASH: ${{ secrets.API_HASH }}
+          API_ID: ${{ secrets.TG_API_ID }}
+          API_HASH: ${{ secrets.TG_API_HASH }}
           RENAMER_BOT_TOKEN: ${{ secrets.RENAMER_BOT_TOKEN }}
-          TELETHON_STRING_SESSION: ${{ secrets.TELETHON_STRING_SESSION }}
+          TELETHON_STRING_SESSION: ${{ secrets.TG_SESSION }}
+
           ADMIN_TELEGRAM_IDS: ${{ secrets.ADMIN_TELEGRAM_IDS }}
           STORAGE_CHANNEL_IDS: ${{ secrets.STORAGE_CHANNEL_IDS }}
           WEB_API_URL: https://thebackroom.lol
