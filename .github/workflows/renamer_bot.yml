@@ -1,0 +1,32 @@
+name: Backroom File Renamer & Thumbnail Bot
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 */5 * * *'
+
+jobs:
+  run-renamer-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: pip install telethon pillow aiohttp
+      - name: Start Renamer Bot
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          RENAMER_BOT_TOKEN: ${{ secrets.RENAMER_BOT_TOKEN }}
+          TELETHON_STRING_SESSION: ${{ secrets.TELETHON_STRING_SESSION }}
+          ADMIN_TELEGRAM_IDS: ${{ secrets.ADMIN_TELEGRAM_IDS }}
+          STORAGE_CHANNEL_IDS: ${{ secrets.STORAGE_CHANNEL_IDS }}
+          WEB_API_URL: https://thebackroom.lol
+          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+          BRAND_TAG: THE_BACKROOM
+          AUTO_RENAME_ON_START: '1'
+          DELETE_OLD_POST: '1'
+        run: timeout 19200 python renamer_bot.py || true
