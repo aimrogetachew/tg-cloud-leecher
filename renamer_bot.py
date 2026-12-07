@@ -18,10 +18,10 @@ log = logging.getLogger("backroom_renamer")
 # 1. CONFIGURATION & 33-CHANNEL MAP
 # ============================================================================
 
-API_ID = int(os.environ.get("API_ID", "0") or 0)
-API_HASH = os.environ.get("API_HASH", "").strip()
-RENAMER_BOT_TOKEN = os.environ.get("RENAMER_BOT_TOKEN", "").strip()
-USER_SESSION = os.environ.get("TELETHON_STRING_SESSION", "").strip()
+API_ID = int((os.environ.get("API_ID") or os.environ.get("TG_API_ID") or "0").strip() or 0)
+API_HASH = (os.environ.get("API_HASH") or os.environ.get("TG_API_HASH") or "").strip()
+RENAMER_BOT_TOKEN = (os.environ.get("RENAMER_BOT_TOKEN") or "").strip()
+USER_SESSION = (os.environ.get("TELETHON_STRING_SESSION") or os.environ.get("TG_SESSION") or "").strip()
 
 ADMIN_IDS = {
     int(x.strip())
