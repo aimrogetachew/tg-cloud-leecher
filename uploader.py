@@ -323,6 +323,7 @@ async def _upload_parallel(
         for t in worker_tasks:
             if not t.done():
                 t.cancel()
+        await asyncio.gather(*worker_tasks, return_exceptions=True)
         for s in senders:
             try:
                 await client._return_exported_sender(s)
