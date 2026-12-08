@@ -4,8 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       urls:
-        description: "Movie/Series URLs (VF, GD, Pixeldrain, Gofile, MediaFire, Mega, Pahe, or direct — space separated)"
-        required: true
+        description: "Movie/Series URLs (space or comma separated — takes priority over queue.json)"
+        required: false
+        default: ""
         type: string
       channel:
         description: "Target Channel (AUTO routes by genre/language/series)"
@@ -61,6 +62,20 @@ on:
         required: false
         default: "10"
         type: string
+      batch:
+        description: "Current batch number (auto-incremented)"
+        required: false
+        default: "1"
+        type: string
+      max_batches:
+        description: "Max self-chained batches per trigger"
+        required: false
+        default: "5"
+        type: string
+
+permissions:
+  contents: write
+  actions: write
 
 concurrency:
   group: tg-cloud-leecher-session
@@ -85,8 +100,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: .leech_state.json
-          key: leech-state-${{ github.run_id }}
+          key: leech-state-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
+            leech-state-${{ github.ref_name }}-
             leech-state-
 
       - name: Install system download & media tools
@@ -95,7 +111,9 @@ jobs:
           sudo apt-get install -y -qq aria2 ffmpeg p7zip-full unrar megatools
 
       - name: Install Python dependencies
-        run: pip install --no-cache-dir -r requirements.txt
+        run: |
+          pip install --no-cache-dir -r requirements.txt
+          pip install -q gdown
 
       - name: Run Cloud Leecher
         env:
@@ -111,8 +129,52 @@ jobs:
           INPUT_MAX_FILES: ${{ inputs.max_files }}
         run: |
           python main.py \
+            --queue-file queue.json \
             --urls "$INPUT_URLS" \
             --channel "$INPUT_CHANNEL" \
             --quality "$INPUT_QUALITY" \
             --title "$INPUT_TITLE" \
             --max-files "$INPUT_MAX_FILES"
+
+      - name: Check queue status for self-chaining
+        id: chain
+        run: |
+          BATCH=${{ inputs.batch }}
+          MAX_BATCHES=${{ inputs.max_batches }}
+          HAS_MORE=$(python -c "import json, os; p='queue_status.json'; d=json.load(open(p)) if os.path.exists(p) else {}; print('true' if d.get('has_more') else 'false')")
+          NEXT_BATCH=$((BATCH + 1))
+          echo "has_more=$HAS_MORE" >> "$GITHUB_OUTPUT"
+          echo "next_batch=$NEXT_BATCH" >> "$GITHUB_OUTPUT"
+          if [ "$HAS_MORE" = "true" ] && [ "$NEXT_BATCH" -le "$MAX_BATCHES" ]; then
+            echo "should_chain=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_chain=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit updated queue & state files
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add queue.json .leech_state.json 2>/dev/null || true
+          git diff --staged --quiet || git commit -m "chore: update queue and dedup state [skip ci]"
+          git pull --rebase origin "${{ github.ref_name }}" || true
+          git push || true
+
+      - name: Trigger next workflow batch
+        if: success() && steps.chain.outputs.should_chain == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+          REPO: ${{ github.repository }}
+          NEXT_BATCH: ${{ steps.chain.outputs.next_batch }}
+          MAX_BATCHES: ${{ inputs.max_batches }}
+          MAX_FILES: ${{ inputs.max_files }}
+          CHANNEL: ${{ inputs.channel }}
+          QUALITY: ${{ inputs.quality }}
+        run: |
+          curl -s -f -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$REPO/actions/workflows/leech.yml/dispatches" \
+            -d "{\"ref\":\"${{ github.ref_name }}\",\"inputs\":{\"batch\":\"$NEXT_BATCH\",\"max_batches\":\"$MAX_BATCHES\",\"max_files\":\"$MAX_FILES\",\"channel\":\"$CHANNEL\",\"quality\":\"$QUALITY\"}}"
