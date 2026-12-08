@@ -502,31 +502,49 @@ async def run():
     ap.add_argument("--pahe-feed", type=int, default=0, help="If >0, scan latest N Pahe posts")
     args = ap.parse_args()
 
+    cli_urls = [u.strip() for u in re.split(r"[\s,]+", args.urls or "") if u.strip()]
     queue_items = load_queue_items(args.queue_file, args.queue_json)
-    using_series_queue = len(queue_items) > 0
 
-    if not using_series_queue:
-        url_list = [u.strip() for u in re.split(r"[\s,]+", args.urls or "") if u.strip()]
+    if cli_urls:
         if args.pahe_feed > 0:
             try:
-                url_list.extend(resolvers.fetch_pahe_latest_posts(args.pahe_feed))
+                cli_urls.extend(resolvers.fetch_pahe_latest_posts(args.pahe_feed))
             except Exception as exc:
                 print(f"[warn] Pahe feed fetch failed: {exc}")
-
-        if not url_list:
-            print("No URLs or queue items provided. Pass --urls, --pahe-feed, or queue.json.")
-            write_status(False, 0, 0)
-            return
-
+        using_series_queue = False
         queue_items = [
             {
                 "title": args.title,
-                "urls": url_list,
+                "urls": cli_urls,
                 "quality": [q.strip() for q in args.quality.split(",") if q.strip()] or ["1080p", "720p"],
                 "channel": args.channel,
                 "max_files": args.max_files,
             }
         ]
+    else:
+        using_series_queue = len(queue_items) > 0
+        if not using_series_queue:
+            fallback_urls: list[str] = []
+            if args.pahe_feed > 0:
+                try:
+                    fallback_urls.extend(resolvers.fetch_pahe_latest_posts(args.pahe_feed))
+                except Exception as exc:
+                    print(f"[warn] Pahe feed fetch failed: {exc}")
+
+            if not fallback_urls:
+                print("No URLs or queue items provided. Paste URLs in the workflow input or queue.json.")
+                write_status(False, 0, 0)
+                return
+
+            queue_items = [
+                {
+                    "title": args.title,
+                    "urls": fallback_urls,
+                    "quality": [q.strip() for q in args.quality.split(",") if q.strip()] or ["1080p", "720p"],
+                    "channel": args.channel,
+                    "max_files": args.max_files,
+                }
+            ]
 
     done_keys = load_state()
     total_uploaded = 0
@@ -579,15 +597,14 @@ async def run():
             await asyncio.gather(producer_task, consumer_task)
             total_uploaded += series_uploaded[0]
 
-            if series_uploaded[0] < series_cap:
-                remaining_items = [it for it in remaining_items if it is not series_item]
-            else:
-                print(
-                    f"[queue] Series '{s_title or '(untitled)'}' reached batch cap "
-                    f"({series_uploaded[0]}/{series_cap}); keeping in queue for next batch."
-                )
-
             if using_series_queue:
+                if series_uploaded[0] < series_cap:
+                    remaining_items = [it for it in remaining_items if it is not series_item]
+                else:
+                    print(
+                        f"[queue] Series '{s_title or '(untitled)'}' reached batch cap "
+                        f"({series_uploaded[0]}/{series_cap}); keeping in queue for next batch."
+                    )
                 save_queue_items(args.queue_file, remaining_items)
     finally:
         await client.disconnect()
