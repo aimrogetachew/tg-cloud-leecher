@@ -12,19 +12,104 @@ import config
 import resolvers
 import uploader
 
+DEFAULT_QUEUE_FILE = "queue.json"
+STATUS_FILE = "queue_status.json"
+
 
 def load_state() -> set[str]:
     p = Path(config.STATE_FILE)
     if p.exists():
         try:
-            return set(json.loads(p.read_text()))
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return set(str(x) for x in data)
         except Exception:
             return set()
     return set()
 
 
 def save_state(done_keys: set[str]):
-    Path(config.STATE_FILE).write_text(json.dumps(sorted(done_keys)[-5000:], indent=2))
+    p = Path(config.STATE_FILE)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(sorted(done_keys)[-10000:], indent=2), encoding="utf-8")
+
+
+def load_queue_items(queue_file: str, queue_json: str) -> list[dict]:
+    raw_items: list[dict] = []
+    if queue_json and queue_json.strip():
+        try:
+            parsed = json.loads(queue_json)
+            if isinstance(parsed, list):
+                raw_items = parsed
+        except Exception as exc:
+            print(f"[warn] Failed to parse --queue-json: {exc}")
+    else:
+        qp = Path(queue_file)
+        if qp.exists():
+            try:
+                parsed = json.loads(qp.read_text(encoding="utf-8"))
+                if isinstance(parsed, list):
+                    raw_items = parsed
+            except Exception as exc:
+                print(f"[warn] Failed to parse {queue_file}: {exc}")
+
+    normalized: list[dict] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+
+        urls_raw = item.get("urls") or []
+        if isinstance(urls_raw, str):
+            urls = [u.strip() for u in re.split(r"[\s,]+", urls_raw) if u.strip()]
+        elif isinstance(urls_raw, list):
+            urls = [str(u).strip() for u in urls_raw if str(u).strip()]
+        else:
+            urls = []
+
+        qual_raw = item.get("quality")
+        if isinstance(qual_raw, list):
+            qual_list = [str(q).strip() for q in qual_raw if str(q).strip()]
+        elif isinstance(qual_raw, str) and qual_raw.strip():
+            qual_list = [q.strip() for q in qual_raw.split(",") if q.strip()]
+        else:
+            qual_list = ["1080p", "720p"]
+
+        try:
+            item_cap = max(1, int(item.get("max_files") or 10))
+        except (TypeError, ValueError):
+            item_cap = 10
+
+        normalized.append(
+            {
+                "title": str(item.get("title") or "").strip(),
+                "urls": urls,
+                "quality": qual_list or ["1080p", "720p"],
+                "channel": str(item.get("channel") or "AUTO").strip() or "AUTO",
+                "max_files": item_cap,
+            }
+        )
+
+    return normalized
+
+
+def save_queue_items(queue_file: str, remaining_items: list[dict]):
+    qp = Path(queue_file)
+    qp.parent.mkdir(parents=True, exist_ok=True)
+    qp.write_text(json.dumps(remaining_items, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def write_status(has_more: bool, remaining_series: int, total_uploaded: int):
+    Path(STATUS_FILE).write_text(
+        json.dumps(
+            {
+                "has_more": has_more,
+                "remaining_series": remaining_series,
+                "total_uploaded": total_uploaded,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
 
 def dedup_key(filename: str, size: int) -> str:
@@ -49,8 +134,8 @@ def download_entry(entry: dict, work_dir: Path) -> Path | None:
     url = entry["download_url"]
     declared_size = int(entry.get("size") or 0)
     fname = entry.get("filename") or ""
-    is_archive = Path(fname).suffix.lower() in config.ARCHIVE_EXTS
 
+    is_archive = Path(fname).suffix.lower() in config.ARCHIVE_EXTS
     if declared_size > 0:
         cap = config.MAX_ARCHIVE_SIZE_BYTES if is_archive else config.MAX_FILE_SIZE_BYTES
         if declared_size > cap:
@@ -100,7 +185,9 @@ def download_entry(entry: dict, work_dir: Path) -> Path | None:
 
     cmd = [
         "aria2c",
-        "-x", "16", "-s", "16", "-k", "1M",
+        "-x", "16",
+        "-s", "16",
+        "-k", "1M",
         "--min-split-size=1M",
         "--connect-timeout=15",
         "--timeout=30",
@@ -125,7 +212,6 @@ def download_entry(entry: dict, work_dir: Path) -> Path | None:
     if res.returncode != 0:
         print(f"[error] aria2c exited {res.returncode}")
         return None
-
     files = [p for p in work_dir.iterdir() if p.is_file() and not p.name.endswith(".aria2")]
     if not files:
         return None
@@ -160,7 +246,8 @@ def unpack_if_archive(downloaded: Path, extract_dir: Path) -> list[Path]:
             print(f"[error] 7z failed on {downloaded.name}")
             return []
         vids = [
-            p for p in sorted(extract_dir.rglob("*"))
+            p
+            for p in sorted(extract_dir.rglob("*"))
             if p.is_file()
             and p.suffix.lower() in config.VIDEO_EXTS
             and "sample" not in p.name.lower()
@@ -178,7 +265,6 @@ def resolve_url_candidates(
 ) -> tuple[dict, list[list[dict]]]:
     """
     Returns (meta_hint, mirror_groups) where mirror_groups is a list of fallback mirror entry lists.
-    If the primary mirror fails to download, the worker can immediately try the next mirror group.
     """
     meta_hint = {"title": custom_title, "year": None, "genres": [], "tags": []}
     mirror_groups: list[list[dict]] = []
@@ -186,12 +272,14 @@ def resolve_url_candidates(
     if "pahe." in raw_url.lower():
         print(f"[pahe] Parsing post: {raw_url}")
         parsed = resolvers.parse_pahe_post(raw_url, quality_filters)
-        meta_hint.update({
-            "title": custom_title or parsed["title"],
-            "year": parsed["year"],
-            "genres": parsed["genres"],
-            "tags": parsed["tags"],
-        })
+        meta_hint.update(
+            {
+                "title": custom_title or parsed["title"],
+                "year": parsed["year"],
+                "genres": parsed["genres"],
+                "tags": parsed["tags"],
+            }
+        )
         if not parsed["mirrors"]:
             print(
                 f"[warn] No direct Pixeldrain/Gofile/Mega links found on {raw_url}. "
@@ -230,6 +318,7 @@ async def download_producer(
     done_keys: set[str],
     quality_filters: list[str],
     custom_title: str,
+    channel_override: str,
     max_files: int,
     stop_event: asyncio.Event,
 ):
@@ -336,7 +425,9 @@ async def download_producer(
                             vid.unlink(missing_ok=True)
                             continue
                         is_last_in_job = idx == len(valid_items) - 1
-                        await queue.put((vid, dk, probe, meta_hint, job_dir if is_last_in_job else None))
+                        await queue.put(
+                            (vid, dk, probe, meta_hint, channel_override, job_dir if is_last_in_job else None)
+                        )
                         queued_count += 1
 
                 if group_had_success:
@@ -351,7 +442,6 @@ async def upload_consumer(
     client,
     queue: asyncio.Queue,
     done_keys: set[str],
-    channel_override: str,
     max_files: int,
     uploaded_counter: list[int],
     stop_event: asyncio.Event,
@@ -363,7 +453,7 @@ async def upload_consumer(
             queue.task_done()
             break
 
-        vid, dk, probe, meta_hint, cleanup_dir = item
+        vid, dk, probe, meta_hint, channel_override, cleanup_dir = item
         try:
             if uploaded_counter[0] >= max_files:
                 stop_event.set()
@@ -378,12 +468,10 @@ async def upload_consumer(
                 override_key=channel_override,
             )
             print(f"[route] {vid.name} -> {ch_key} ({ch_id})")
-
             msg_id = await uploader.upload_video(
                 client, ch_id, vid, probe, custom_title=meta_hint["title"]
             )
             print(f"[done] Uploaded to {ch_key} | msg_id={msg_id}")
-
             done_keys.add(dk)
             save_state(done_keys)
             uploaded_counter[0] += 1
@@ -405,6 +493,8 @@ async def upload_consumer(
 async def run():
     ap = argparse.ArgumentParser(description="Standalone Telegram Cloud Leecher")
     ap.add_argument("--urls", default="", help="Space/comma/newline separated URLs")
+    ap.add_argument("--queue-file", default=DEFAULT_QUEUE_FILE, help="Path to JSON series queue file")
+    ap.add_argument("--queue-json", default="", help="Inline JSON array of series queue items")
     ap.add_argument("--channel", default="AUTO", help="Channel key override or AUTO")
     ap.add_argument("--quality", default="1080p,720p", help="Comma-separated quality filter")
     ap.add_argument("--title", default="", help="Optional custom display title")
@@ -412,52 +502,105 @@ async def run():
     ap.add_argument("--pahe-feed", type=int, default=0, help="If >0, scan latest N Pahe posts")
     args = ap.parse_args()
 
-    url_list = [u.strip() for u in re.split(r"[\s,]+", args.urls or "") if u.strip()]
-    if args.pahe_feed > 0:
-        try:
-            url_list.extend(resolvers.fetch_pahe_latest_posts(args.pahe_feed))
-        except Exception as exc:
-            print(f"[warn] Pahe feed fetch failed: {exc}")
+    queue_items = load_queue_items(args.queue_file, args.queue_json)
+    using_series_queue = len(queue_items) > 0
 
-    if not url_list:
-        print("No URLs provided. Pass --urls or --pahe-feed.")
-        return
+    if not using_series_queue:
+        url_list = [u.strip() for u in re.split(r"[\s,]+", args.urls or "") if u.strip()]
+        if args.pahe_feed > 0:
+            try:
+                url_list.extend(resolvers.fetch_pahe_latest_posts(args.pahe_feed))
+            except Exception as exc:
+                print(f"[warn] Pahe feed fetch failed: {exc}")
 
-    quality_filters = [q.strip() for q in args.quality.split(",") if q.strip()]
+        if not url_list:
+            print("No URLs or queue items provided. Pass --urls, --pahe-feed, or queue.json.")
+            write_status(False, 0, 0)
+            return
+
+        queue_items = [
+            {
+                "title": args.title,
+                "urls": url_list,
+                "quality": [q.strip() for q in args.quality.split(",") if q.strip()] or ["1080p", "720p"],
+                "channel": args.channel,
+                "max_files": args.max_files,
+            }
+        ]
+
     done_keys = load_state()
-    uploaded_counter = [0]
-    queue: asyncio.Queue = asyncio.Queue(maxsize=2)
-    stop_event = asyncio.Event()
+    total_uploaded = 0
+    remaining_items = list(queue_items)
 
     client = await uploader.create_client()
     try:
-        producer_task = asyncio.create_task(
-            download_producer(
-                queue,
-                url_list,
-                done_keys,
-                quality_filters,
-                args.title,
-                args.max_files,
-                stop_event,
+        for idx, series_item in enumerate(queue_items):
+            if total_uploaded >= args.max_files:
+                break
+
+            budget_left = args.max_files - total_uploaded
+            series_cap = min(series_item["max_files"], budget_left)
+            s_title = series_item["title"] or args.title
+            s_quality = series_item["quality"]
+            s_channel = series_item["channel"] if series_item["channel"] != "AUTO" else args.channel
+            s_urls = series_item["urls"]
+
+            print(
+                f"\n[queue] Starting series {idx + 1}/{len(queue_items)}: "
+                f"{s_title or '(untitled)'} | quality={s_quality} | cap={series_cap}"
             )
-        )
-        consumer_task = asyncio.create_task(
-            upload_consumer(
-                client,
-                queue,
-                done_keys,
-                args.channel,
-                args.max_files,
-                uploaded_counter,
-                stop_event,
+
+            series_uploaded = [0]
+            q: asyncio.Queue = asyncio.Queue(maxsize=2)
+            stop_event = asyncio.Event()
+
+            producer_task = asyncio.create_task(
+                download_producer(
+                    q,
+                    s_urls,
+                    done_keys,
+                    s_quality,
+                    s_title,
+                    s_channel,
+                    series_cap,
+                    stop_event,
+                )
             )
-        )
-        await asyncio.gather(producer_task, consumer_task)
+            consumer_task = asyncio.create_task(
+                upload_consumer(
+                    client,
+                    q,
+                    done_keys,
+                    series_cap,
+                    series_uploaded,
+                    stop_event,
+                )
+            )
+            await asyncio.gather(producer_task, consumer_task)
+            total_uploaded += series_uploaded[0]
+
+            if series_uploaded[0] < series_cap:
+                remaining_items = [it for it in remaining_items if it is not series_item]
+            else:
+                print(
+                    f"[queue] Series '{s_title or '(untitled)'}' reached batch cap "
+                    f"({series_uploaded[0]}/{series_cap}); keeping in queue for next batch."
+                )
+
+            if using_series_queue:
+                save_queue_items(args.queue_file, remaining_items)
     finally:
         await client.disconnect()
         shutil.rmtree(config.DOWNLOAD_DIR, ignore_errors=True)
-        print(f"\nRun complete. Total uploaded: {uploaded_counter[0]} file(s).")
+        if using_series_queue:
+            save_queue_items(args.queue_file, remaining_items)
+        has_more = len(remaining_items) > 0 if using_series_queue else False
+        write_status(has_more, len(remaining_items), total_uploaded)
+
+    print(
+        f"\nRun complete. Total uploaded: {total_uploaded} file(s) | "
+        f"Remaining series in queue: {len(remaining_items)} | has_more={has_more}"
+    )
 
 
 if __name__ == "__main__":
