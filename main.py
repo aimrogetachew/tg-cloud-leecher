@@ -63,7 +63,11 @@ def download_entry(entry: dict, work_dir: Path) -> Path | None:
         if not shutil.which("megatools"):
             cmd = ["megadl", "--no-progress", "--path", str(work_dir), mega_url]
         print(f"[download] megatools -> {mega_url}")
-        res = subprocess.run(cmd)
+        try:
+            res = subprocess.run(cmd, timeout=120)
+        except subprocess.TimeoutExpired:
+            print(f"[warn] megatools timed out after 120s (likely Mega 509 quota) for {mega_url}")
+            return None
         if res.returncode != 0:
             print(f"[error] megatools failed for {mega_url}")
             return None
@@ -169,7 +173,9 @@ def unpack_if_archive(downloaded: Path, extract_dir: Path) -> list[Path]:
     return []
 
 
-def resolve_url_candidates(raw_url: str, quality_filters: list[str], custom_title: str) -> tuple[dict, list[list[dict]]]:
+def resolve_url_candidates(
+    raw_url: str, quality_filters: list[str], custom_title: str
+) -> tuple[dict, list[list[dict]]]:
     """
     Returns (meta_hint, mirror_groups) where mirror_groups is a list of fallback mirror entry lists.
     If the primary mirror fails to download, the worker can immediately try the next mirror group.
@@ -193,8 +199,15 @@ def resolve_url_candidates(raw_url: str, quality_filters: list[str], custom_titl
             )
             return meta_hint, []
 
-        # Prioritize faster hosts first (Pixeldrain / direct HTTP > Gofile > GDrive > Mega)
-        host_rank = {"pixeldrain": 0, "direct": 1, "http": 1, "gofile": 2, "gdrive": 3, "google_drive": 3, "mega": 4}
+        host_rank = {
+            "pixeldrain": 0,
+            "direct": 1,
+            "http": 1,
+            "gofile": 2,
+            "gdrive": 3,
+            "google_drive": 3,
+            "mega": 4,
+        }
         sorted_mirrors = sorted(
             parsed["mirrors"],
             key=lambda m: host_rank.get(str(m.get("host", "")).lower(), 5),
@@ -247,7 +260,6 @@ async def download_producer(
                 print(f"[warn] Could not resolve downloadable files from: {clean_url}")
                 continue
 
-            # Try mirror groups in priority order; stop once one mirror group succeeds
             for group_idx, entries in enumerate(mirror_groups):
                 if stop_event.is_set() or queued_count >= max_files:
                     break
