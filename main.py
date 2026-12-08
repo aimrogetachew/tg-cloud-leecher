@@ -43,7 +43,7 @@ def is_html_file(path: Path) -> bool:
 
 
 def download_entry(entry: dict, work_dir: Path) -> Path | None:
-    """Downloads via megatools, gdown (Google Drive), or aria2c (16 connections)."""
+    """Downloads via megatools, gdown (Google Drive), or aria2c (16 connections, fail-fast)."""
     work_dir.mkdir(parents=True, exist_ok=True)
     host = entry["host"]
     url = entry["download_url"]
@@ -97,12 +97,16 @@ def download_entry(entry: dict, work_dir: Path) -> Path | None:
     cmd = [
         "aria2c",
         "-x", "16", "-s", "16", "-k", "1M",
-        "--max-tries=4",
-        "--retry-wait=5",
+        "--min-split-size=1M",
+        "--connect-timeout=15",
+        "--timeout=30",
+        "--lowest-speed-limit=200K",
+        "--max-tries=3",
+        "--retry-wait=3",
         "--file-allocation=none",
         "--content-disposition-default-utf8=true",
         "--auto-file-name-renaming=false",
-        "--summary-interval=15",
+        "--summary-interval=20",
         "-d", str(work_dir),
     ]
     for k, v in (entry.get("headers") or {}).items():
@@ -131,7 +135,7 @@ def download_entry(entry: dict, work_dir: Path) -> Path | None:
 
 
 def unpack_if_archive(downloaded: Path, extract_dir: Path) -> list[Path]:
-    """Returns list of verified video paths, extracting archives and deleting the archive immediately."""
+    """Returns list of verified video paths, extracting archives with multi-threading and deleting immediately."""
     ext = downloaded.suffix.lower()
     if ext in config.VIDEO_EXTS:
         return [downloaded]
@@ -143,7 +147,10 @@ def unpack_if_archive(downloaded: Path, extract_dir: Path) -> list[Path]:
             return []
         extract_dir.mkdir(parents=True, exist_ok=True)
         print(f"[extract] Unpacking {downloaded.name}...")
-        res = subprocess.run(["7z", "x", "-y", f"-o{extract_dir}", str(downloaded)], capture_output=True)
+        res = subprocess.run(
+            ["7z", "x", "-y", "-mmt=on", f"-o{extract_dir}", str(downloaded)],
+            capture_output=True,
+        )
         downloaded.unlink(missing_ok=True)
         if res.returncode != 0:
             print(f"[error] 7z failed on {downloaded.name}")
@@ -162,29 +169,13 @@ def unpack_if_archive(downloaded: Path, extract_dir: Path) -> list[Path]:
     return []
 
 
-async def process_url(
-    client,
-    raw_url: str,
-    done_keys: set[str],
-    channel_override: str,
-    quality_filters: list[str],
-    custom_title: str,
-    max_files: int,
-    uploaded_counter: list[int],
-):
-    raw_url = re.sub(r"^https?://", "https://", (raw_url or "").strip(), flags=re.IGNORECASE)
-    if not raw_url:
-        return
-
-    if "pahe.plus" in raw_url.lower():
-        print(
-            f"[skip] {raw_url} is a pahe.plus hCaptcha gate. "
-            "Pass the final VF / GD / Mega / Pixeldrain link after solving the captcha."
-        )
-        return
-
+def resolve_url_candidates(raw_url: str, quality_filters: list[str], custom_title: str) -> tuple[dict, list[list[dict]]]:
+    """
+    Returns (meta_hint, mirror_groups) where mirror_groups is a list of fallback mirror entry lists.
+    If the primary mirror fails to download, the worker can immediately try the next mirror group.
+    """
     meta_hint = {"title": custom_title, "year": None, "genres": [], "tags": []}
-    download_entries = []
+    mirror_groups: list[list[dict]] = []
 
     if "pahe." in raw_url.lower():
         print(f"[pahe] Parsing post: {raw_url}")
@@ -200,98 +191,203 @@ async def process_url(
                 f"[warn] No direct Pixeldrain/Gofile/Mega links found on {raw_url}. "
                 "If links are behind a rotating ad-shortener, paste the resolved mirror link directly."
             )
-            return
-        for m in parsed["mirrors"]:
+            return meta_hint, []
+
+        # Prioritize faster hosts first (Pixeldrain / direct HTTP > Gofile > GDrive > Mega)
+        host_rank = {"pixeldrain": 0, "direct": 1, "http": 1, "gofile": 2, "gdrive": 3, "google_drive": 3, "mega": 4}
+        sorted_mirrors = sorted(
+            parsed["mirrors"],
+            key=lambda m: host_rank.get(str(m.get("host", "")).lower(), 5),
+        )
+        for m in sorted_mirrors:
             resolved = resolvers.resolve_mirror_url(m["url"])
             if resolved:
-                download_entries.extend(resolved)
-                break
+                mirror_groups.append(resolved)
     else:
-        download_entries = resolvers.resolve_mirror_url(raw_url)
+        resolved = resolvers.resolve_mirror_url(raw_url)
+        if resolved:
+            mirror_groups.append(resolved)
 
-    if not download_entries:
-        print(f"[warn] Could not resolve downloadable files from: {raw_url}")
-        return
+    return meta_hint, mirror_groups
 
+
+async def download_producer(
+    queue: asyncio.Queue,
+    url_list: list[str],
+    done_keys: set[str],
+    quality_filters: list[str],
+    custom_title: str,
+    max_files: int,
+    stop_event: asyncio.Event,
+):
+    """Background worker that resolves, downloads, unpacks, and probes while uploads run in parallel."""
     base_work = Path(config.DOWNLOAD_DIR)
-    for entry in download_entries:
-        if uploaded_counter[0] >= max_files:
-            print(f"[limit] Reached max_files={max_files} for this run.")
-            return
+    queued_count = 0
 
-        if entry.get("filename") and entry.get("size"):
-            dk = dedup_key(entry["filename"], entry["size"])
-            if dk in done_keys:
-                print(f"[dedup] Already uploaded: {entry['filename']}")
+    try:
+        for raw_url in url_list:
+            if stop_event.is_set() or queued_count >= max_files:
+                break
+
+            clean_url = re.sub(r"^https?://", "https://", (raw_url or "").strip(), flags=re.IGNORECASE)
+            if not clean_url:
                 continue
 
-        job_dir = base_work / f"job_{random.randint(1000, 9999)}"
-        extract_dir = job_dir / "extracted"
-        try:
-            downloaded = download_entry(entry, job_dir)
-            if not downloaded or not downloaded.exists():
+            if "pahe.plus" in clean_url.lower():
+                print(
+                    f"[skip] {clean_url} is a pahe.plus hCaptcha gate. "
+                    "Pass the final VF / GD / Mega / Pixeldrain link after solving the captcha."
+                )
                 continue
 
-            videos = unpack_if_archive(downloaded, extract_dir)
-            for vid in videos:
-                if uploaded_counter[0] >= max_files:
+            meta_hint, mirror_groups = await asyncio.to_thread(
+                resolve_url_candidates, clean_url, quality_filters, custom_title
+            )
+            if not mirror_groups:
+                print(f"[warn] Could not resolve downloadable files from: {clean_url}")
+                continue
+
+            # Try mirror groups in priority order; stop once one mirror group succeeds
+            for group_idx, entries in enumerate(mirror_groups):
+                if stop_event.is_set() or queued_count >= max_files:
                     break
-                fsize = vid.stat().st_size
-                if fsize > config.MAX_FILE_SIZE_BYTES:
-                    print(f"[skip] Over 2 GB Telegram Free limit ({fsize / (1024**3):.2f} GB): {vid.name}")
-                    vid.unlink(missing_ok=True)
-                    continue
-                if fsize < config.MIN_VIDEO_SIZE_BYTES:
-                    vid.unlink(missing_ok=True)
-                    continue
 
-                dk = dedup_key(vid.name, fsize)
-                if dk in done_keys:
-                    print(f"[dedup] Already uploaded: {vid.name}")
-                    vid.unlink(missing_ok=True)
-                    continue
+                group_had_success = False
+                for entry in entries:
+                    if stop_event.is_set() or queued_count >= max_files:
+                        break
 
-                probe = uploader.probe_video(vid)
-                if not probe:
-                    print(f"[skip] Invalid/corrupt video (ffprobe failed): {vid.name}")
-                    vid.unlink(missing_ok=True)
-                    continue
+                    if entry.get("filename") and entry.get("size"):
+                        dk = dedup_key(entry["filename"], entry["size"])
+                        if dk in done_keys:
+                            print(f"[dedup] Already uploaded: {entry['filename']}")
+                            group_had_success = True
+                            continue
 
-                vcodec = str(
-                    probe.get("vcodec") or probe.get("video_codec") or probe.get("codec") or ""
-                ).lower()
-                if "av1" in vcodec:
-                    print(f"[skip] Excluded AV1 video: {vid.name}")
-                    vid.unlink(missing_ok=True)
-                    continue
+                    job_dir = base_work / f"job_{random.randint(1000, 99999)}"
+                    extract_dir = job_dir / "extracted"
 
-                ch_key, ch_id = config.pick_channel(
-                    title=meta_hint["title"] or vid.stem,
-                    filename=vid.name,
-                    genres=meta_hint["genres"],
-                    tags=meta_hint["tags"],
-                    year=meta_hint["year"],
-                    override_key=channel_override,
-                )
-                print(f"[route] {vid.name} -> {ch_key} ({ch_id})")
+                    downloaded = await asyncio.to_thread(download_entry, entry, job_dir)
+                    if not downloaded or not downloaded.exists():
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                        continue
 
-                msg_id = await uploader.upload_video(
-                    client, ch_id, vid, probe, custom_title=meta_hint["title"]
-                )
-                print(f"[done] Uploaded to {ch_key} | msg_id={msg_id}")
+                    group_had_success = True
+                    videos = await asyncio.to_thread(unpack_if_archive, downloaded, extract_dir)
+                    if not videos:
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                        continue
 
-                done_keys.add(dk)
-                save_state(done_keys)
-                uploaded_counter[0] += 1
+                    valid_items = []
+                    for vid in videos:
+                        if queued_count + len(valid_items) >= max_files:
+                            vid.unlink(missing_ok=True)
+                            continue
 
-                vid.unlink(missing_ok=True)
+                        fsize = vid.stat().st_size
+                        if fsize > config.MAX_FILE_SIZE_BYTES:
+                            print(f"[skip] Over 2 GB Telegram Free limit ({fsize / (1024**3):.2f} GB): {vid.name}")
+                            vid.unlink(missing_ok=True)
+                            continue
+                        if fsize < config.MIN_VIDEO_SIZE_BYTES:
+                            vid.unlink(missing_ok=True)
+                            continue
 
-                if uploaded_counter[0] < max_files:
-                    pause = random.randint(config.UPLOAD_DELAY_MIN, config.UPLOAD_DELAY_MAX)
-                    print(f"[pace] Sleeping {pause}s...")
+                        dk = dedup_key(vid.name, fsize)
+                        if dk in done_keys:
+                            print(f"[dedup] Already uploaded: {vid.name}")
+                            vid.unlink(missing_ok=True)
+                            continue
+
+                        probe = await asyncio.to_thread(uploader.probe_video, vid)
+                        if not probe:
+                            print(f"[skip] Invalid/corrupt video (ffprobe failed): {vid.name}")
+                            vid.unlink(missing_ok=True)
+                            continue
+
+                        vcodec = str(
+                            probe.get("vcodec") or probe.get("video_codec") or probe.get("codec") or ""
+                        ).lower()
+                        if "av1" in vcodec:
+                            print(f"[skip] Excluded AV1 video: {vid.name}")
+                            vid.unlink(missing_ok=True)
+                            continue
+
+                        valid_items.append((vid, dk, probe))
+
+                    if not valid_items:
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                        continue
+
+                    for idx, (vid, dk, probe) in enumerate(valid_items):
+                        if stop_event.is_set() or queued_count >= max_files:
+                            vid.unlink(missing_ok=True)
+                            continue
+                        is_last_in_job = idx == len(valid_items) - 1
+                        await queue.put((vid, dk, probe, meta_hint, job_dir if is_last_in_job else None))
+                        queued_count += 1
+
+                if group_had_success:
+                    break
+                if group_idx + 1 < len(mirror_groups):
+                    print("[fallback] Primary mirror failed, trying next mirror...")
+    finally:
+        await queue.put(None)
+
+
+async def upload_consumer(
+    client,
+    queue: asyncio.Queue,
+    done_keys: set[str],
+    channel_override: str,
+    max_files: int,
+    uploaded_counter: list[int],
+    stop_event: asyncio.Event,
+):
+    """Uploads ready videos from the queue while the next video downloads concurrently."""
+    while True:
+        item = await queue.get()
+        if item is None:
+            queue.task_done()
+            break
+
+        vid, dk, probe, meta_hint, cleanup_dir = item
+        try:
+            if uploaded_counter[0] >= max_files:
+                stop_event.set()
+                continue
+
+            ch_key, ch_id = config.pick_channel(
+                title=meta_hint["title"] or vid.stem,
+                filename=vid.name,
+                genres=meta_hint["genres"],
+                tags=meta_hint["tags"],
+                year=meta_hint["year"],
+                override_key=channel_override,
+            )
+            print(f"[route] {vid.name} -> {ch_key} ({ch_id})")
+
+            msg_id = await uploader.upload_video(
+                client, ch_id, vid, probe, custom_title=meta_hint["title"]
+            )
+            print(f"[done] Uploaded to {ch_key} | msg_id={msg_id}")
+
+            done_keys.add(dk)
+            save_state(done_keys)
+            uploaded_counter[0] += 1
+
+            if uploaded_counter[0] >= max_files:
+                stop_event.set()
+            elif not queue.empty() or not stop_event.is_set():
+                pause = random.randint(config.UPLOAD_DELAY_MIN, config.UPLOAD_DELAY_MAX)
+                if pause > 0:
+                    print(f"[pace] Sleeping {pause}s (next download continues in background)...")
                     await asyncio.sleep(pause)
         finally:
-            shutil.rmtree(job_dir, ignore_errors=True)
+            vid.unlink(missing_ok=True)
+            if cleanup_dir is not None:
+                shutil.rmtree(cleanup_dir, ignore_errors=True)
+            queue.task_done()
 
 
 async def run():
@@ -318,22 +414,34 @@ async def run():
     quality_filters = [q.strip() for q in args.quality.split(",") if q.strip()]
     done_keys = load_state()
     uploaded_counter = [0]
+    queue: asyncio.Queue = asyncio.Queue(maxsize=2)
+    stop_event = asyncio.Event()
 
     client = await uploader.create_client()
     try:
-        for u in url_list:
-            if uploaded_counter[0] >= args.max_files:
-                break
-            await process_url(
-                client,
-                u,
+        producer_task = asyncio.create_task(
+            download_producer(
+                queue,
+                url_list,
                 done_keys,
-                args.channel,
                 quality_filters,
                 args.title,
                 args.max_files,
-                uploaded_counter,
+                stop_event,
             )
+        )
+        consumer_task = asyncio.create_task(
+            upload_consumer(
+                client,
+                queue,
+                done_keys,
+                args.channel,
+                args.max_files,
+                uploaded_counter,
+                stop_event,
+            )
+        )
+        await asyncio.gather(producer_task, consumer_task)
     finally:
         await client.disconnect()
         shutil.rmtree(config.DOWNLOAD_DIR, ignore_errors=True)
