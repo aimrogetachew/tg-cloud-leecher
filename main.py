@@ -444,6 +444,7 @@ async def upload_consumer(
     done_keys: set[str],
     max_files: int,
     uploaded_counter: list[int],
+    new_uploads_counter: list[int],
     stop_event: asyncio.Event,
 ):
     """Uploads ready videos from the queue while the next video downloads concurrently."""
@@ -475,6 +476,7 @@ async def upload_consumer(
             done_keys.add(dk)
             save_state(done_keys)
             uploaded_counter[0] += 1
+            new_uploads_counter[0] += 1
 
             if uploaded_counter[0] >= max_files:
                 stop_event.set()
@@ -548,6 +550,7 @@ async def run():
 
     done_keys = load_state()
     total_uploaded = 0
+    new_uploads = [0]
     remaining_items = list(queue_items)
 
     client = await uploader.create_client()
@@ -591,6 +594,7 @@ async def run():
                     done_keys,
                     series_cap,
                     series_uploaded,
+                    new_uploads,
                     stop_event,
                 )
             )
@@ -611,12 +615,16 @@ async def run():
         shutil.rmtree(config.DOWNLOAD_DIR, ignore_errors=True)
         if using_series_queue:
             save_queue_items(args.queue_file, remaining_items)
-        has_more = len(remaining_items) > 0 if using_series_queue else False
-        write_status(has_more, len(remaining_items), total_uploaded)
+            has_more = len(remaining_items) > 0
+            remaining_count = len(remaining_items)
+        else:
+            has_more = total_uploaded >= args.max_files and new_uploads[0] > 0
+            remaining_count = 1 if has_more else 0
+        write_status(has_more, remaining_count, total_uploaded)
 
     print(
         f"\nRun complete. Total uploaded: {total_uploaded} file(s) | "
-        f"Remaining series in queue: {len(remaining_items)} | has_more={has_more}"
+        f"Remaining series in queue: {remaining_count} | has_more={has_more}"
     )
 
 
