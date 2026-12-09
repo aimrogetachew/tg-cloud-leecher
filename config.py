@@ -19,7 +19,7 @@ TG_SESSION = os.environ.get("TG_SESSION", "").strip()
 
 # Free-tier safety guards (Telegram Free = 2 GB max; GitHub runner disk = 14 GB)
 MAX_FILE_SIZE_BYTES = int(_env_float("MAX_FILE_SIZE_GB", 1.95) * 1024 * 1024 * 1024)
-MAX_ARCHIVE_SIZE_BYTES = int(_env_float("MAX_ARCHIVE_SIZE_GB", 5.5) * 1024 * 1024 * 1024)
+MAX_ARCHIVE_SIZE_BYTES = int(_env_float("MAX_ARCHIVE_SIZE_GB", 15.0) * 1024 * 1024 * 1024)
 MIN_VIDEO_SIZE_BYTES = 15 * 1024 * 1024  # Skip tiny samples/trailers under 15 MB
 UPLOAD_DELAY_MIN = _env_int("UPLOAD_DELAY_MIN", 6)
 UPLOAD_DELAY_MAX = _env_int("UPLOAD_DELAY_MAX", 12)
