@@ -496,4 +496,4 @@ async def run():
     ap = argparse.ArgumentParser(description="Standalone Telegram Cloud Leecher")
     ap.add_argument("--urls", default="", help="Space/comma/newline separated URLs")
     ap.add_argument("--queue-file", default=DEFAULT_QUEUE_FILE, help="Path to JSON series queue file")
-ncio.run(run())
+asyncio.run(run())
