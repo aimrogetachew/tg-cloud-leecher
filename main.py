@@ -496,4 +496,137 @@ async def run():
     ap = argparse.ArgumentParser(description="Standalone Telegram Cloud Leecher")
     ap.add_argument("--urls", default="", help="Space/comma/newline separated URLs")
     ap.add_argument("--queue-file", default=DEFAULT_QUEUE_FILE, help="Path to JSON series queue file")
-asyncio.run(run())
+    ap.add_argument("--queue-json", default="", help="Inline JSON array of series queue items")
+    ap.add_argument("--channel", default="AUTO", help="Channel key override or AUTO")
+    ap.add_argument("--quality", default="1080p,720p", help="Comma-separated quality filter")
+    ap.add_argument("--title", default="", help="Optional custom display title")
+    ap.add_argument("--max-files", type=int, default=10, help="Max files per run")
+    ap.add_argument("--pahe-feed", type=int, default=0, help="If >0, scan latest N Pahe posts")
+    args = ap.parse_args()
+
+    cli_urls = [u.strip() for u in re.split(r"[\s,]+", args.urls or "") if u.strip()]
+    queue_items = load_queue_items(args.queue_file, args.queue_json)
+
+    if cli_urls:
+        if args.pahe_feed > 0:
+            try:
+                cli_urls.extend(resolvers.fetch_pahe_latest_posts(args.pahe_feed))
+            except Exception as exc:
+                print(f"[warn] Pahe feed fetch failed: {exc}")
+        using_series_queue = False
+        queue_items = [
+            {
+                "title": args.title,
+                "urls": cli_urls,
+                "quality": [q.strip() for q in args.quality.split(",") if q.strip()] or ["1080p", "720p"],
+                "channel": args.channel,
+                "max_files": args.max_files,
+            }
+        ]
+    else:
+        using_series_queue = len(queue_items) > 0
+        if not using_series_queue:
+            fallback_urls: list[str] = []
+            if args.pahe_feed > 0:
+                try:
+                    fallback_urls.extend(resolvers.fetch_pahe_latest_posts(args.pahe_feed))
+                except Exception as exc:
+                    print(f"[warn] Pahe feed fetch failed: {exc}")
+
+            if not fallback_urls:
+                print("No URLs or queue items provided. Paste URLs in the workflow input or queue.json.")
+                write_status(False, 0, 0)
+                return
+
+            queue_items = [
+                {
+                    "title": args.title,
+                    "urls": fallback_urls,
+                    "quality": [q.strip() for q in args.quality.split(",") if q.strip()] or ["1080p", "720p"],
+                    "channel": args.channel,
+                    "max_files": args.max_files,
+                }
+            ]
+
+    done_keys = load_state()
+    total_uploaded = 0
+    new_uploads = [0]
+    remaining_items = list(queue_items)
+
+    client = await uploader.create_client()
+    try:
+        for idx, series_item in enumerate(queue_items):
+            if total_uploaded >= args.max_files:
+                break
+
+            budget_left = args.max_files - total_uploaded
+            series_cap = min(series_item["max_files"], budget_left)
+            s_title = series_item["title"] or args.title
+            s_quality = series_item["quality"]
+            s_channel = series_item["channel"] if series_item["channel"] != "AUTO" else args.channel
+            s_urls = series_item["urls"]
+
+            print(
+                f"\n[queue] Starting series {idx + 1}/{len(queue_items)}: "
+                f"{s_title or '(untitled)'} | quality={s_quality} | cap={series_cap}"
+            )
+
+            series_uploaded = [0]
+            q: asyncio.Queue = asyncio.Queue(maxsize=2)
+            stop_event = asyncio.Event()
+
+            producer_task = asyncio.create_task(
+                download_producer(
+                    q,
+                    s_urls,
+                    done_keys,
+                    s_quality,
+                    s_title,
+                    s_channel,
+                    series_cap,
+                    stop_event,
+                )
+            )
+            consumer_task = asyncio.create_task(
+                upload_consumer(
+                    client,
+                    q,
+                    done_keys,
+                    series_cap,
+                    series_uploaded,
+                    new_uploads,
+                    stop_event,
+                )
+            )
+            await asyncio.gather(producer_task, consumer_task)
+            total_uploaded += series_uploaded[0]
+
+            if using_series_queue:
+                if series_uploaded[0] < series_cap:
+                    remaining_items = [it for it in remaining_items if it is not series_item]
+                else:
+                    print(
+                        f"[queue] Series '{s_title or '(untitled)'}' reached batch cap "
+                        f"({series_uploaded[0]}/{series_cap}); keeping in queue for next batch."
+                    )
+                save_queue_items(args.queue_file, remaining_items)
+    finally:
+        await client.disconnect()
+        shutil.rmtree(config.DOWNLOAD_DIR, ignore_errors=True)
+        if using_series_queue:
+            save_queue_items(args.queue_file, remaining_items)
+            has_more = len(remaining_items) > 0
+            remaining_count = len(remaining_items)
+        else:
+            has_more = total_uploaded >= args.max_files and new_uploads[0] > 0
+            remaining_count = 1 if has_more else 0
+        write_status(has_more, remaining_count, total_uploaded)
+
+    print(
+        f"\nRun complete. Total uploaded: {total_uploaded} file(s) | "
+        f"Remaining series in queue: {remaining_count} | has_more={has_more}"
+    )
+
+
+if __name__ == "__main__":
+    asyncio.run(run())
