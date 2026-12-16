@@ -21,8 +21,8 @@ TG_SESSION = os.environ.get("TG_SESSION", "").strip()
 MAX_FILE_SIZE_BYTES = int(_env_float("MAX_FILE_SIZE_GB", 1.95) * 1024 * 1024 * 1024)
 MAX_ARCHIVE_SIZE_BYTES = int(_env_float("MAX_ARCHIVE_SIZE_GB", 15.0) * 1024 * 1024 * 1024)
 MIN_VIDEO_SIZE_BYTES = 15 * 1024 * 1024  # Skip tiny samples/trailers under 15 MB
-UPLOAD_DELAY_MIN = _env_int("UPLOAD_DELAY_MIN", 6)
-UPLOAD_DELAY_MAX = _env_int("UPLOAD_DELAY_MAX", 12)
+UPLOAD_DELAY_MIN = _env_int("UPLOAD_DELAY_MIN", 1)
+UPLOAD_DELAY_MAX = _env_int("UPLOAD_DELAY_MAX", 3)
 DOWNLOAD_DIR = os.environ.get("DOWNLOAD_DIR", "").strip() or "/tmp/tg_leech_work"
 STATE_FILE = os.environ.get("STATE_FILE", "").strip() or ".leech_state.json"
 
