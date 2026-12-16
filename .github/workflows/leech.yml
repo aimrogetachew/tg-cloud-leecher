@@ -127,7 +127,8 @@ jobs:
           MEGA_USER: ${{ secrets.MEGA_USER }}
           MEGA_PASS: ${{ secrets.MEGA_PASS }}
           MAX_RUNTIME_MIN: "55"
-          PREFETCH: "3"
+          PREFETCH: "4"
+          JOB_PARALLEL: "0"
           UPLOAD_WORKERS: "8"
           INPUT_URLS: ${{ inputs.urls }}
           INPUT_CHANNEL: ${{ inputs.channel }}
