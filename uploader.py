@@ -17,6 +17,7 @@ from telethon.tl.types import DocumentAttributeFilename, InputFile, InputFileBig
 import config
 
 _DIALOG_ENTITIES: dict[int, object] = {}
+UPLOAD_WORKERS = max(1, int(os.environ.get("UPLOAD_WORKERS", "").strip() or 8))
 
 LANG_MAP = {
     "eng": "English",
@@ -205,15 +206,20 @@ async def create_client() -> TelegramClient:
     me = await client.get_me()
 
     _DIALOG_ENTITIES.clear()
-    main_dialogs = await client.get_dialogs(limit=None, archived=False)
-    arch_dialogs = await client.get_dialogs(limit=None, archived=True)
-    all_dialogs = list(main_dialogs) + list(arch_dialogs)
-
-    for d in all_dialogs:
-        ent = getattr(d, "input_entity", None) or d.entity
-        _DIALOG_ENTITIES[d.id] = ent
-
     unique_targets = set(config.CHANNELS.values())
+
+    def _load(dialogs) -> None:
+        for d in dialogs:
+            _DIALOG_ENTITIES[d.id] = getattr(d, "input_entity", None) or d.entity
+
+    main_dialogs = await client.get_dialogs(limit=None, archived=False)
+    _load(main_dialogs)
+    arch_dialogs = []
+    # archived dialogs are only fetched when some target channel is still missing (saves startup time)
+    if not all(cid in _DIALOG_ENTITIES for cid in unique_targets):
+        arch_dialogs = await client.get_dialogs(limit=None, archived=True)
+        _load(arch_dialogs)
+    all_dialogs = list(main_dialogs) + list(arch_dialogs)
     matched = sum(1 for cid in unique_targets if cid in _DIALOG_ENTITIES)
     print(
         f"[telegram] Logged in as @{me.username or me.id} | "
@@ -242,7 +248,7 @@ async def _upload_parallel(
     file_path: Path,
     clean_name: str,
     progress_callback=None,
-    workers: int = 4,
+    workers: int = UPLOAD_WORKERS,
     part_size_kb: int = 512,
 ):
     """Uploads file parts concurrently across a small pool of MTProto senders."""
@@ -377,7 +383,7 @@ async def upload_video(
                                 file_path,
                                 clean_name,
                                 progress_callback=progress,
-                                workers=4,
+                                workers=UPLOAD_WORKERS,
                                 part_size_kb=512,
                             )
                         except Exception as exc:
