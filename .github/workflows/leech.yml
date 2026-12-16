@@ -84,7 +84,7 @@ concurrency:
 jobs:
   leech:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 80
 
     steps:
       - name: Checkout repo
@@ -105,23 +105,30 @@ jobs:
             leech-state-${{ github.ref_name }}-
             leech-state-
 
-      - name: Install system download & media tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq aria2 ffmpeg p7zip-full unrar megatools
+      - name: Install system download & media tools (cached)
+        uses: awalsh128/cache-apt-pkgs-action@v1
+        with:
+          packages: aria2 ffmpeg p7zip-full unrar megatools
+          version: "1.0"
 
       - name: Install Python dependencies
         run: |
           pip install --no-cache-dir -r requirements.txt
-          pip install -q gdown
+          pip install -q gdown cryptg
 
       - name: Run Cloud Leecher
+        timeout-minutes: 65
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
           GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
           GOFILE_WT: ${{ secrets.GOFILE_WT }}
+          MEGA_USER: ${{ secrets.MEGA_USER }}
+          MEGA_PASS: ${{ secrets.MEGA_PASS }}
+          MAX_RUNTIME_MIN: "55"
+          PREFETCH: "3"
+          UPLOAD_WORKERS: "8"
           INPUT_URLS: ${{ inputs.urls }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_QUALITY: ${{ inputs.quality }}
