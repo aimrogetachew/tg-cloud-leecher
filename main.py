@@ -66,6 +66,9 @@ MAX_RUNTIME_MIN = _env_num("MAX_RUNTIME_MIN", 75)
 MIN_FREE_BYTES = int(_env_num("MIN_FREE_GB", 3) * 1024 ** 3)
 STALL_SEC = int(_env_num("MEGA_STALL_SEC", 240))
 PREFETCH = max(1, int(_env_num("PREFETCH", 2)))
+JOB_PARALLEL = max(0, int(_env_num("JOB_PARALLEL", 0)))   # links downloaded at once; 0 = no limit (disk-gated)
+DL_RESERVE = int(_env_num("DL_RESERVE_GB", 2) * 1024 ** 3)   # disk reserved per in-flight download
+_INFLIGHT = 0
 PAHE_LOOKUP = os.environ.get("PAHE_LOOKUP", "1").strip().lower() not in ("0", "false", "no", "off")
 PAHE_API = os.environ.get("PAHE_API", "").strip() or "https://pahe.ink/wp-json/wp/v2/posts"
 NOTIFY_CHAT = os.environ.get("NOTIFY_CHAT", "").strip() or "me"
@@ -753,6 +756,22 @@ async def ensure_meta(ctx: JobCtx, filename: str) -> None:
 
 
 # ======================================================================= producer (download side)
+async def reserve_disk(run: Run) -> None:
+    """Disk gate: with unlimited parallel downloads, only start one if its worst-case size still fits."""
+    global _INFLIGHT
+    for _ in range(360):
+        free = shutil.disk_usage(run.work_dir).free
+        if _INFLIGHT == 0 or free - _INFLIGHT * DL_RESERVE >= MIN_FREE_BYTES + DL_RESERVE:
+            break
+        await asyncio.sleep(10)
+    _INFLIGHT += 1
+
+
+def release_disk(*_a) -> None:
+    global _INFLIGHT
+    _INFLIGHT = max(0, _INFLIGHT - 1)
+
+
 async def wait_for_disk(run: Run) -> None:
     for _ in range(60):
         if shutil.disk_usage(run.work_dir).free >= MIN_FREE_BYTES:
@@ -802,9 +821,12 @@ async def run_variant(run: Run, ctx: JobCtx, label: str, url: str, has_next: boo
         if run.args.dry_run:
             log(f"[dry-run] could not list {url}; a real run would download the whole folder")
             return "handled"
-        await wait_for_disk(run)
+        await reserve_disk(run)
         ddir = jdir / "all"
-        files = await asyncio.to_thread(lambda: (mega_download(url, ddir), collect_files(ddir))[1])
+        try:
+            files = await asyncio.to_thread(lambda: (mega_download(url, ddir), collect_files(ddir))[1])
+        finally:
+            release_disk()
         if not files:
             ctx.dl_failed = True
             return "next"
@@ -844,9 +866,11 @@ async def run_variant(run: Run, ctx: JobCtx, label: str, url: str, has_next: boo
     async def start_dl(i: int) -> None:
         if i >= len(targets) or i in dl_tasks:
             return
-        await wait_for_disk(run)
+        await reserve_disk(run)
         d = jdir / f"d{next(_ids)}"
-        dl_tasks[i] = (asyncio.create_task(asyncio.to_thread(download_remote, targets[i], d)), d)
+        t = asyncio.create_task(asyncio.to_thread(download_remote, targets[i], d))
+        t.add_done_callback(release_disk)
+        dl_tasks[i] = (t, d)
 
     try:
         for i, r in enumerate(targets):
@@ -952,25 +976,41 @@ def settle(run: Run, ctx: JobCtx) -> None:
 
 
 async def producer(run: Run, jobs: list[dict]) -> None:
-    try:
-        for job in jobs:
-            reason = "cap" if run.planned >= run.args.max_files else ("time" if run.time_up() else None)
-            if reason:
-                run.stop = run.stop or reason
-                run.unfinished_cli = run.unfinished_cli or job["_ref"] is None
-                continue
-            ctx = make_ctx(job, run.args)
+    """Runs up to JOB_PARALLEL jobs (links) at once; uploads still go out one by one."""
+    async def handle(job: dict) -> None:
+        reason = "cap" if run.planned >= run.args.max_files else ("time" if run.time_up() else None)
+        if reason:
+            run.stop = run.stop or reason
+            run.unfinished_cli = run.unfinished_cli or job["_ref"] is None
+            return
+        ctx = make_ctx(job, run.args)
+        try:
+            await prepare_job(run, ctx)
+        except MegaQuota as exc:
+            run.mega_blocked = True
+            ctx.deferred = True
+            log(f"[mega] {exc} - Mega paused for this run (links stay in the queue)")
+        except Exception as exc:
+            log(f"[error] job crashed: {exc!r}")
+            ctx.ok = False
+        ctx.sealed = True
+        settle(run, ctx)
+
+    async def worker(jq: asyncio.Queue) -> None:
+        while True:
             try:
-                await prepare_job(run, ctx)
-            except MegaQuota as exc:
-                run.mega_blocked = True
-                ctx.deferred = True
-                log(f"[mega] {exc} - Mega paused for this run (links stay in the queue)")
-            except Exception as exc:
-                log(f"[error] job crashed: {exc!r}")
-                ctx.ok = False
-            ctx.sealed = True
-            settle(run, ctx)
+                job = jq.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            await handle(job)
+
+    try:
+        jq: asyncio.Queue = asyncio.Queue()
+        for job in jobs:
+            jq.put_nowait(job)
+        n = max(1, len(jobs) if JOB_PARALLEL <= 0 else min(JOB_PARALLEL, len(jobs)))
+        log(f"[run] downloading {n} link(s) in parallel")
+        await asyncio.gather(*(worker(jq) for _ in range(n)))
     finally:
         run.producer_done = True
         await run.q.put(None)
